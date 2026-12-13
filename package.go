@@ -10,7 +10,6 @@ import (
 // Package integrates the Dittofeed client into a Laravel for Go application.
 type Package struct {
 	configure []func(*Config)
-	cfg       Config
 	client    *Client
 }
 
@@ -41,7 +40,6 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		return err
 	}
 
-	p.cfg = cfg
 	p.client = NewClient(cfg)
 
 	app.Services(p)
@@ -53,7 +51,12 @@ func (p *Package) Register(app *laravel.Registrar) error {
 func (p *Package) Client() *Client { return p.client }
 
 // Config returns the active Dittofeed configuration.
-func (p *Package) Config() Config { return p.cfg }
+func (p *Package) Config() Config {
+	if p == nil || p.client == nil {
+		return Config{}
+	}
+	return p.client.Config()
+}
 
 // From retrieves the registered *Package from ctx.
 func From(ctx context.Context) *Package {

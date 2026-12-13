@@ -423,3 +423,357 @@ func TestLaravelPackageIntegration(t *testing.T) {
 		t.Fatalf("expected 1 batch call, got %d", received.Load())
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestIdentifyAndTrackSharedSeed(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var batches [][]map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Batch []map[string]any `json:"batch"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		batches = append(batches, body.Batch)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	client := dittofeed.NewClient(dittofeed.Config{
+		APIURL:     srv.URL,
+		WriteKey:   "df_key",
+		HTTPClient: srv.Client(),
+	})
+
+	for range 2 {
+		if err := client.IdentifyAndTrack(context.Background(),
+			dittofeed.IdentifyRequest{UserID: "u1", Seed: "order-42"},
+			dittofeed.TrackRequest{UserID: "u1", Event: "PAID", Seed: "order-42"},
+		); err != nil {
+			t.Fatalf("IdentifyAndTrack failed: %v", err)
+		}
+	}
+
+	if err := client.IdentifyAndTrack(context.Background(),
+		dittofeed.IdentifyRequest{UserID: "u1", Seed: "order-42", MessageID: "explicit-id"},
+		dittofeed.TrackRequest{UserID: "u1", Event: "PAID", Seed: "order-42", MessageID: "explicit-tr"},
+	); err != nil {
+		t.Fatalf("IdentifyAndTrack explicit failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) != 3 {
+		t.Fatalf("expected 3 batches, got %d", len(batches))
+	}
+	id1, tr1 := batches[0][0]["messageId"], batches[0][1]["messageId"]
+	id2, tr2 := batches[1][0]["messageId"], batches[1][1]["messageId"]
+	if id1 == tr1 {
+		t.Fatalf("shared seed produced duplicate messageIds: %v", id1)
+	}
+	if id1 != id2 || tr1 != tr2 {
+		t.Fatalf("shared seed IDs not deterministic: (%v,%v) vs (%v,%v)", id1, tr1, id2, tr2)
+	}
+	if batches[2][0]["messageId"] != "explicit-id" || batches[2][1]["messageId"] != "explicit-tr" {
+		t.Fatalf("explicit IDs were overwritten: %v", batches[2])
+	}
+}
+
+func TestPerAttemptTimeoutRetriesAndParentDeadlineStops(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	hc := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if attempts.Add(1) == 1 {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       http.NoBody,
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	client := dittofeed.NewClient(dittofeed.Config{
+		APIURL:         "https://dittofeed.example.com",
+		WriteKey:       "df_key",
+		Timeout:        25 * time.Millisecond,
+		MaxRetries:     2,
+		RetryBaseDelay: 5 * time.Millisecond,
+		HTTPClient:     hc,
+	})
+
+	if err := client.Track(context.Background(), dittofeed.TrackRequest{UserID: "u1", Event: "PING"}); err != nil {
+		t.Fatalf("expected retry after per-attempt timeout to succeed, got %v", err)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("expected 2 attempts, got %d", attempts.Load())
+	}
+
+	// Expired parent context must not retry.
+	var expiredAttempts atomic.Int32
+	hc2 := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			expiredAttempts.Add(1)
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}),
+	}
+	client2 := dittofeed.NewClient(dittofeed.Config{
+		APIURL:         "https://dittofeed.example.com",
+		WriteKey:       "df_key",
+		Timeout:        200 * time.Millisecond,
+		MaxRetries:     3,
+		RetryBaseDelay: 5 * time.Millisecond,
+		HTTPClient:     hc2,
+	})
+	parentCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	err := client2.Track(parentCtx, dittofeed.TrackRequest{UserID: "u1", Event: "PING"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if expiredAttempts.Load() != 1 {
+		t.Fatalf("expired parent context should stop after 1 attempt, got %d", expiredAttempts.Load())
+	}
+}
+
+func TestClientConfigIsolation(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var gotTraits []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		if tr, ok := body["traits"].(map[string]any); ok {
+			gotTraits = append(gotTraits, tr)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	origTraits := map[string]any{"env": "prod"}
+	origProps := map[string]any{"tier": "pro"}
+	cfg := dittofeed.Config{
+		APIURL:            srv.URL,
+		WriteKey:          "df_key",
+		HTTPClient:        srv.Client(),
+		DefaultTraits:     origTraits,
+		DefaultProperties: origProps,
+	}
+	client := dittofeed.NewClient(cfg)
+
+	// Mutate original maps and returned Config() maps concurrently with dispatches.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			origTraits["env"] = "mutated"
+			origTraits["injected"] = i
+			origProps["tier"] = "hacked"
+			ret := client.Config()
+			ret.DefaultTraits["env"] = "returned-mutated"
+			ret.DefaultProperties["tier"] = "returned-mutated"
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 10 {
+			if err := client.Identify(context.Background(), dittofeed.IdentifyRequest{UserID: "u1"}); err != nil {
+				t.Errorf("Identify failed: %v", err)
+			}
+		}
+	}()
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, tr := range gotTraits {
+		if tr["env"] != "prod" {
+			t.Fatalf("client default traits were mutated: %v", tr)
+		}
+		if _, leaked := tr["injected"]; leaked {
+			t.Fatalf("injected trait leaked into client: %v", tr)
+		}
+	}
+}
+
+func TestRedirectDoesNotReportDelivery(t *testing.T) {
+	t.Parallel()
+
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/redirected" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			http.Redirect(w, r, "/redirected", code)
+		}))
+		client := dittofeed.NewClient(dittofeed.Config{
+			APIURL:     srv.URL,
+			WriteKey:   "df_key",
+			HTTPClient: srv.Client(),
+		})
+		err := client.Track(context.Background(), dittofeed.TrackRequest{UserID: "u1", Event: "E"})
+		var apiErr *dittofeed.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != code {
+			srv.Close()
+			t.Fatalf("status %d: expected APIError with %d, got %v", code, code, err)
+		}
+		if st := client.DispatchBatch(context.Background(), []dittofeed.Message{{Type: "track", UserID: "u1", Event: "E"}}); st != dittofeed.StatusFailed {
+			srv.Close()
+			t.Fatalf("status %d: expected StatusFailed, got %q", code, st)
+		}
+		srv.Close()
+	}
+}
+
+func TestConfigValidateURLs(t *testing.T) {
+	t.Parallel()
+
+	invalid := []string{
+		"not-a-url",
+		"ftp://example.com",
+		"https://:8080",
+		"https://example.com?region=eu",
+		"https://example.com?",
+		"https://example.com#frag",
+		"https://example.com#",
+	}
+	for _, u := range invalid {
+		if err := (dittofeed.Config{APIURL: u}).Validate(); !errors.Is(err, dittofeed.ErrInvalidConfig) {
+			t.Errorf("Validate(%q) = %v, want ErrInvalidConfig", u, err)
+		}
+	}
+	valid := []string{
+		"https://dittofeed.example.com",
+		"http://localhost:3000",
+		"https://dittofeed.example.com/prefix",
+	}
+	for _, u := range valid {
+		if err := (dittofeed.Config{APIURL: u}).Validate(); err != nil {
+			t.Errorf("Validate(%q) unexpected error: %v", u, err)
+		}
+	}
+}
+
+func TestExcessiveRetryAfterDoesNotBlockOrOverflow(t *testing.T) {
+	t.Parallel()
+
+	for _, headerVal := range []string{"99999999999999999999", "86400", "Mon, 01 Jan 2099 00:00:00 GMT"} {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Retry-After", headerVal)
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		client := dittofeed.NewClient(dittofeed.Config{
+			APIURL:         srv.URL,
+			WriteKey:       "df_key",
+			MaxRetries:     3,
+			RetryBaseDelay: time.Millisecond,
+			HTTPClient:     srv.Client(),
+		})
+		start := time.Now()
+		err := client.Track(context.Background(), dittofeed.TrackRequest{UserID: "u1", Event: "E"})
+		elapsed := time.Since(start)
+		srv.Close()
+
+		var apiErr *dittofeed.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("Retry-After %q: expected 429 APIError, got %v", headerVal, err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("Retry-After %q: expected 1 attempt, got %d", headerVal, attempts.Load())
+		}
+		if elapsed > time.Second {
+			t.Fatalf("Retry-After %q: took too long (%v)", headerVal, elapsed)
+		}
+	}
+}
+
+func TestPermanentTransportErrorNotRetried(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	permErr := errors.New("unsupported protocol or permanent failure")
+	client := dittofeed.NewClient(dittofeed.Config{
+		APIURL:         "https://dittofeed.example.com",
+		WriteKey:       "df_key",
+		MaxRetries:     3,
+		RetryBaseDelay: time.Millisecond,
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				attempts.Add(1)
+				return nil, permErr
+			}),
+		},
+	})
+	err := client.Track(context.Background(), dittofeed.TrackRequest{UserID: "u1", Event: "E"})
+	if !errors.Is(err, permErr) {
+		t.Fatalf("expected permanent error, got %v", err)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("permanent transport error should not be retried, got %d attempts", attempts.Load())
+	}
+}
+
+func TestDispatchBatchInvalidConfigAndPackageConfigSync(t *testing.T) {
+	t.Parallel()
+
+	badClient := dittofeed.NewClient(dittofeed.Config{
+		APIURL:   "https://example.com?bad=query",
+		WriteKey: "df_key",
+	})
+	if st := badClient.DispatchBatch(context.Background(), []dittofeed.Message{{Type: "track", UserID: "u", Event: "E"}}); st != dittofeed.StatusFailed {
+		t.Fatalf("malformed config on enabled client should return StatusFailed, got %q", st)
+	}
+
+	env := config.NewEnv(map[string]string{
+		"APP_ENV":               "testing",
+		"APP_KEY":               "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"SESSION_DRIVER":        "memory",
+		"CACHE_STORE":           "memory",
+		"DITTOFEED_API_URL":     "https://dittofeed.example.com",
+		"DITTOFEED_WRITE_KEY":   "df_env_key",
+		"DITTOFEED_MAX_RETRIES": "-5",
+		"DITTOFEED_TIMEOUT_MS":  "0",
+	})
+	pkg := dittofeed.New()
+	app, err := laravel.New(laravel.Options{
+		Env:      env,
+		Config:   config.FromEnv(env),
+		Packages: []laravel.Package{pkg},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New failed: %v", err)
+	}
+	defer app.Close()
+
+	pCfg := pkg.Config()
+	cCfg := pkg.Client().Config()
+	if pCfg.Timeout != cCfg.Timeout || pCfg.RetryBaseDelay != cCfg.RetryBaseDelay || pCfg.MaxRetries != cCfg.MaxRetries {
+		t.Fatalf("Package.Config() %+v != Client.Config() %+v", pCfg, cCfg)
+	}
+	if pCfg.Timeout != dittofeed.DefaultTimeout || pCfg.RetryBaseDelay != dittofeed.DefaultRetryBaseDelay || pCfg.MaxRetries != 0 {
+		t.Fatalf("expected normalized defaults, got %+v", pCfg)
+	}
+}

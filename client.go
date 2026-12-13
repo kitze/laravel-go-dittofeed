@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -58,7 +61,13 @@ func (c Config) ResolveAPIURL() string {
 func (c Config) Validate() error {
 	base := c.ResolveAPIURL()
 	u, err := url.Parse(base)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil ||
+		(u.Scheme != "http" && u.Scheme != "https") ||
+		u.Hostname() == "" ||
+		u.RawQuery != "" ||
+		u.ForceQuery ||
+		u.Fragment != "" ||
+		strings.Contains(base, "#") {
 		return fmt.Errorf("%w: %q", ErrInvalidConfig, base)
 	}
 	return nil
@@ -112,8 +121,21 @@ type Client struct {
 	now        func() time.Time
 }
 
+const maxRetryDelay = 30 * time.Second
+
+func noRedirectPolicy(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func cloneConfig(cfg Config) Config {
+	cfg.DefaultTraits = cloneMap(cfg.DefaultTraits)
+	cfg.DefaultProperties = cloneMap(cfg.DefaultProperties)
+	return cfg
+}
+
 // NewClient constructs a Client from cfg.
 func NewClient(cfg Config) *Client {
+	cfg = cloneConfig(cfg)
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = DefaultTimeout
@@ -125,9 +147,18 @@ func NewClient(cfg Config) *Client {
 	if cfg.MaxRetries < 0 {
 		cfg.MaxRetries = 0
 	}
-	hc := cfg.HTTPClient
-	if hc == nil {
-		hc = &http.Client{Timeout: timeout}
+	var hc *http.Client
+	if cfg.HTTPClient == nil {
+		hc = &http.Client{
+			Timeout:       timeout,
+			CheckRedirect: noRedirectPolicy,
+		}
+	} else {
+		cp := *cfg.HTTPClient
+		if cp.CheckRedirect == nil {
+			cp.CheckRedirect = noRedirectPolicy
+		}
+		hc = &cp
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -145,7 +176,7 @@ func (c *Client) Config() Config {
 	if c == nil {
 		return Config{}
 	}
-	return c.cfg
+	return cloneConfig(c.cfg)
 }
 
 // IsConfigured reports whether the client has a write key and is enabled.
@@ -298,6 +329,13 @@ func (c *Client) IdentifyAndTrack(ctx context.Context, id IdentifyRequest, tr Tr
 	if c == nil || !c.cfg.IsConfigured() {
 		return ErrDisabled
 	}
+	if seed := strings.TrimSpace(id.Seed); seed != "" &&
+		seed == strings.TrimSpace(tr.Seed) &&
+		strings.TrimSpace(id.MessageID) == "" &&
+		strings.TrimSpace(tr.MessageID) == "" {
+		id.Seed = seed + ":identify"
+		tr.Seed = seed + ":track"
+	}
 	idMsg, err := NewIdentifyMessage(id)
 	if err != nil {
 		return err
@@ -338,7 +376,7 @@ func (c *Client) DispatchBatch(ctx context.Context, messages []Message) Dispatch
 		return StatusDisabled
 	}
 	if err := c.cfg.Validate(); err != nil {
-		return StatusDisabled
+		return StatusFailed
 	}
 	if err := c.Batch(ctx, messages); err != nil {
 		return StatusFailed
@@ -414,13 +452,19 @@ func (c *Client) postJSON(ctx context.Context, path string, payload any) error {
 		if err == nil {
 			return nil
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		lastErr = err
 		if attempt == attempts-1 || !isRetryableError(err) {
 			return lastErr
 		}
 		delay := retryDelay
+		if delay > maxRetryDelay {
+			return lastErr
+		}
 		if delay <= 0 {
-			delay = c.cfg.RetryBaseDelay << attempt
+			delay = retryBackoff(c.cfg.RetryBaseDelay, attempt)
 		}
 		if err := sleepWithContext(ctx, delay); err != nil {
 			return err
@@ -466,14 +510,55 @@ func (c *Client) doOnce(ctx context.Context, endpoint, authHeader, rawWriteKey s
 }
 
 func isRetryableError(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		return apiErr.IsRetryable()
 	}
-	return true
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return dnsErr.Timeout() || dnsErr.Temporary()
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return netErr.Timeout()
+	}
+	return false
+}
+
+func retryBackoff(base time.Duration, attempt int) time.Duration {
+	if base <= 0 {
+		base = DefaultRetryBaseDelay
+	}
+	if base >= maxRetryDelay {
+		return maxRetryDelay
+	}
+	d := base
+	for i := 0; i < attempt; i++ {
+		if d > maxRetryDelay/2 {
+			return maxRetryDelay
+		}
+		d *= 2
+	}
+	return d
 }
 
 func parseRetryAfter(val string, now time.Time) time.Duration {
@@ -481,8 +566,17 @@ func parseRetryAfter(val string, now time.Time) time.Duration {
 	if v == "" {
 		return 0
 	}
-	if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		const maxSecs = math.MaxInt64 / int64(time.Second)
+		if secs >= maxSecs {
+			return time.Duration(math.MaxInt64)
+		}
 		return time.Duration(secs) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(v, "-") {
+		return time.Duration(math.MaxInt64)
 	}
 	if t, err := http.ParseTime(v); err == nil {
 		if d := t.Sub(now); d > 0 {
